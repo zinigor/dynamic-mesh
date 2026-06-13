@@ -9,6 +9,7 @@ layout(set = 0, binding = 1, std430) writeonly buffer PosOut { float positions_o
 layout(set = 0, binding = 2, std430) readonly buffer EdgeOffsets { uint edge_offsets[]; };
 layout(set = 0, binding = 3, std430) readonly buffer EdgeNeighbors { uint neighbor_ids[]; };
 layout(set = 0, binding = 4, std430) readonly buffer EdgeRest { float rest_lengths[]; };
+layout(set = 0, binding = 5, std430) readonly buffer RestRadii { float rest_radii[]; };
 //INCLUDE_COMMON
 
 vec3 read_pos(uint i) {
@@ -39,10 +40,11 @@ void main() {
 	p += correction * P.jacobi_omega;
 
 	// Radial shape constraint: spring toward this vertex's rest distance
-	// from the ball center (bending-stiffness proxy / shape memory).
+	// from the ball center (bending-stiffness proxy / shape memory). The rest
+	// distance is per-vertex so plasticity can shrink it into a permanent dent.
 	float radial_length = length(p);
 	if (radial_length > 1e-9) {
-		float radial_stretch = radial_length - P.rest_radius;
+		float radial_stretch = radial_length - rest_radii[i];
 		p -= p * (radial_stretch / ((1.0 + P.shape_alpha) * radial_length));
 	}
 

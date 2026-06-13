@@ -15,26 +15,31 @@ const SoftBodyGPU = preload("res://src/softbody_gpu.gd")
 
 const DT := 1.0 / 60.0
 const CHECKS_PER_SUITE := 7
+const PLASTICITY_CHECKS := 5
 var failures := 0
 var checks_run := 0
 
 
 func _init() -> void:
 	var mesh: Dictionary = Icosphere.create(1.0, 3)
-	var expected := 3 * CHECKS_PER_SUITE
+	var expected := 3 * CHECKS_PER_SUITE + PLASTICITY_CHECKS
 
 	for shape in ["box", "cylinder", "sphere"]:
 		var cpu := SoftBodyCPU.new()
 		cpu.setup(mesh.positions, mesh.indices)
 		_run_suite("cpu/" + shape, cpu, shape)
+	var cpu_p := SoftBodyCPU.new()
+	cpu_p.setup(mesh.positions, mesh.indices)
+	_run_plasticity("cpu/plastic", cpu_p)
 
 	var gpu := SoftBodyGPU.new()
 	if gpu.setup(mesh.positions, mesh.indices):
 		print("gpu device: ", gpu.device_name)
-		expected += 3 * CHECKS_PER_SUITE
+		expected += 3 * CHECKS_PER_SUITE + PLASTICITY_CHECKS
 		for shape in ["box", "cylinder", "sphere"]:
 			gpu.reset()
 			_run_suite("gpu/" + shape, gpu, shape)
+		_run_plasticity("gpu/plastic", gpu)
 		gpu.cleanup()
 	else:
 		print("gpu solver unavailable (no local RenderingDevice) - skipped")
@@ -98,6 +103,57 @@ func _run_suite(label: String, soft, shape: String) -> void:
 	for i in pos.size():
 		dev = maxf(dev, (pos[i] - soft.rest[i]).length())
 	_check("elastic recovery", dev < 0.05, "max deviation = %.3f" % dev)
+
+
+func _max_deviation(soft) -> float:
+	var pos: PackedVector3Array = soft.get_positions()
+	var dev := 0.0
+	for i in pos.size():
+		dev = maxf(dev, (pos[i] - soft.rest[i]).length())
+	return dev
+
+
+# With plasticity on, a deep press must leave a permanent, stable dent after
+# the tool retracts — unlike the elastic suites, which must fully recover.
+func _run_plasticity(label: String, soft) -> void:
+	print(label)
+	soft.reset()
+	soft.params.plastic_enabled = true
+	soft.params.plastic_yield = 0.05
+	soft.params.plastic_edge_yield = 0.05
+	soft.params.plastic_rate = 0.5
+
+	var pusher := PusherTool.new()
+	pusher.type = "box"
+	# Press deep and hold ~2 s so plastic flow accumulates.
+	for f in 210:
+		var t := minf(f / 90.0, 1.0)
+		var tip := 1.6 + (0.45 - 1.6) * t
+		pusher.set_transform(Vector3(0, 0, tip + pusher.tip_half_depth()), Basis.IDENTITY)
+		soft.step(DT, pusher)
+
+	# Retract and let it settle.
+	pusher.set_transform(Vector3(0, 0, 5), Basis.IDENTITY)
+	for f in 240:
+		soft.step(DT, pusher)
+
+	_check("positions finite under plasticity", _all_finite(soft.get_positions()))
+	var dent := _max_deviation(soft)
+	_check("permanent dent remains after retract", dent > 0.03, "deviation = %.3f" % dent)
+	_check("dent bounded (no blow-up)", dent < 0.8, "deviation = %.3f" % dent)
+
+	var c := Vector3.ZERO
+	for p in soft.get_positions():
+		c += p
+	c /= soft.get_positions().size()
+	_check("ball still pinned", c.length() < 1e-3, "centroid = %.6f" % c.length())
+
+	# Idle: the deadband must hold the dent steady, not creep or heal away.
+	for f in 240:
+		soft.step(DT, pusher)
+	var dent_idle := _max_deviation(soft)
+	_check("dent stable at rest (no runaway creep)", absf(dent_idle - dent) < 0.03,
+		"settled = %.3f, idle = %.3f" % [dent, dent_idle])
 
 
 func _check(name: String, ok: bool, detail := "") -> void:

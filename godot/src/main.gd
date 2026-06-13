@@ -186,6 +186,19 @@ func _build_ui() -> void:
 	_add_slider(vbox, "damping", 0.0, 5.0, solver.params.damping, func(v): solver.params.damping = v)
 	_add_slider(vbox, "substeps", 4, 20, solver.params.substeps, func(v): solver.params.substeps = int(v))
 
+	var plastic := CheckButton.new()
+	plastic.text = "plasticity (permanent dents)"
+	plastic.button_pressed = solver.params.plastic_enabled
+	plastic.toggled.connect(func(on): solver.params.plastic_enabled = on)
+	vbox.add_child(plastic)
+	# Tie radial and edge yield to one slider: strain below this springs back,
+	# strain above it is permanently absorbed. Lower = dents more readily.
+	_add_slider(vbox, "yield", 0.01, 0.2, solver.params.plastic_yield, func(v):
+		solver.params.plastic_yield = v
+		solver.params.plastic_edge_yield = v)
+	_add_slider(vbox, "plastic rate", 0.0, 1.0, solver.params.plastic_rate,
+		func(v): solver.params.plastic_rate = v)
+
 	var reset := Button.new()
 	reset.text = "reset ball"
 	reset.pressed.connect(func(): solver.reset())

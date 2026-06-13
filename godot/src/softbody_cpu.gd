@@ -14,6 +14,10 @@ var params := {
 	"pressure": 1.0,
 	"damping": 0.8,
 	"substeps": 6,
+	"plastic_enabled": false,
+	"plastic_yield": 0.06,        # radial strain (fraction of radius) before flow
+	"plastic_rate": 0.3,          # over-yield strain baked per frame
+	"plastic_edge_yield": 0.06,
 }
 
 var num_particles: int
@@ -28,7 +32,10 @@ var rest_lengths: PackedFloat32Array
 var rest_radii: PackedFloat32Array
 var rest_volume: float
 var rest_center: Vector3
+var rest_radius: float             # reference radius, for plasticity clamping
 var contact_force := 0.0
+var _rest_lengths_init: PackedFloat32Array
+var _rest_radii_init: PackedFloat32Array
 
 
 func setup(positions: PackedVector3Array, mesh_indices: PackedInt32Array) -> bool:
@@ -66,6 +73,9 @@ func setup(positions: PackedVector3Array, mesh_indices: PackedInt32Array) -> boo
 	rest_radii.resize(num_particles)
 	for i in num_particles:
 		rest_radii[i] = (rest[i] - rest_center).length()
+	rest_radius = rest_radii[0]
+	_rest_lengths_init = rest_lengths.duplicate()
+	_rest_radii_init = rest_radii.duplicate()
 
 	rest_volume = volume()
 	return true
@@ -79,6 +89,8 @@ func reset() -> void:
 	pos = rest.duplicate()
 	prev = rest.duplicate()
 	vel.fill(Vector3.ZERO)
+	rest_lengths = _rest_lengths_init.duplicate()
+	rest_radii = _rest_radii_init.duplicate()
 	contact_force = 0.0
 
 
@@ -103,6 +115,31 @@ func step(dt: float, pusher) -> void:
 	for s in substeps:
 		impulse += _substep(h, pusher)
 	contact_force = impulse / (dt * dt / substeps)
+	if params.plastic_enabled:
+		_apply_plasticity()
+
+
+# Bake over-yield strain into the rest lengths/radii once per frame, turning a
+# transient dent permanent. Mirrors plasticity.glsl; see its header.
+func _apply_plasticity() -> void:
+	var rate: float = params.plastic_rate
+	var r_yield: float = params.plastic_yield
+	var e_yield: float = params.plastic_edge_yield
+	for i in num_particles:
+		var radius := (pos[i] - rest_center).length()
+		rest_radii[i] = clampf(_flow(rest_radii[i], radius, r_yield, rate),
+			0.25 * rest_radius, 1.3 * rest_radius)
+	for e in rest_lengths.size():
+		var length := pos[edges[e * 2]].distance_to(pos[edges[e * 2 + 1]])
+		rest_lengths[e] = maxf(1e-4, _flow(rest_lengths[e], length, e_yield, rate))
+
+
+func _flow(rest_value: float, current: float, yield_band: float, rate: float) -> float:
+	var strain := current - rest_value
+	var over := absf(strain) - yield_band
+	if over <= 0.0:
+		return rest_value
+	return rest_value + rate * signf(strain) * over
 
 
 func _substep(h: float, pusher) -> float:

@@ -11,7 +11,7 @@
 extends RefCounted
 
 const WG := 64
-const KERNELS := ["integrate", "solve", "volume_pre", "volume_apply", "velocity", "normals"]
+const KERNELS := ["integrate", "solve", "volume_pre", "volume_apply", "velocity", "normals", "plasticity"]
 
 var params := {
 	"edge_compliance": 2.5e-5,
@@ -20,6 +20,10 @@ var params := {
 	"damping": 0.8,
 	"substeps": 10,
 	"jacobi_omega": 0.5,
+	"plastic_enabled": false,
+	"plastic_yield": 0.06,        # radial strain (fraction of radius) before flow
+	"plastic_rate": 0.3,          # over-yield strain baked per frame
+	"plastic_edge_yield": 0.06,
 }
 
 var rd: RenderingDevice
@@ -42,6 +46,8 @@ var _buf := {}        # name -> RID
 var _shaders := {}    # name -> RID
 var _pipelines := {}  # name -> RID
 var _sets := {}       # name -> RID
+var _e_rest_init: PackedByteArray     # pristine rest lengths, for reset()
+var _rest_radii_init: PackedByteArray # pristine rest radii, for reset()
 
 
 func is_gpu() -> bool:
@@ -152,6 +158,14 @@ func _create_buffers() -> void:
 			t_pairs.append(pair[1])
 	t_offs[num_particles] = acc
 
+	# Per-vertex rest radius (distance from center), mutated by plasticity.
+	var radii := PackedFloat32Array()
+	radii.resize(num_particles)
+	for i in num_particles:
+		radii[i] = (rest[i] - rest_center).length()
+	_e_rest_init = e_rest.to_byte_array()
+	_rest_radii_init = radii.to_byte_array()
+
 	var zeros3 := PackedFloat32Array()
 	zeros3.resize(num_particles * 3)
 	var zeros1 := PackedFloat32Array()
@@ -159,6 +173,7 @@ func _create_buffers() -> void:
 	var zeros_partials := PackedFloat32Array()
 	zeros_partials.resize(groups * 2)
 
+	_buf.rest_radii = _storage(_rest_radii_init)
 	_buf.pos = _storage(_pos_f.to_byte_array())
 	_buf.pos_tmp = _storage(zeros3.to_byte_array())
 	_buf.prev = _storage(_pos_f.to_byte_array())
@@ -209,11 +224,12 @@ func _uniforms(bufs: Array) -> Array:
 func _create_uniform_sets() -> void:
 	var bindings := {
 		"integrate": ["pos", "prev", "vel", "contact"],
-		"solve": ["pos", "pos_tmp", "e_offs", "e_nbrs", "e_rest"],
+		"solve": ["pos", "pos_tmp", "e_offs", "e_nbrs", "e_rest", "rest_radii"],
 		"volume_pre": ["pos_tmp", "t_offs", "t_pairs", "grad", "partials"],
 		"volume_apply": ["pos_tmp", "grad", "partials", "contact"],
 		"velocity": ["pos_tmp", "prev", "vel", "pos"],
 		"normals": ["pos", "t_offs", "t_pairs", "normals"],
+		"plasticity": ["pos", "e_offs", "e_nbrs", "e_rest", "rest_radii"],
 	}
 	for name in KERNELS:
 		_sets[name] = rd.uniform_set_create(_uniforms(bindings[name]), _shaders[name], 0)
@@ -224,7 +240,7 @@ func _create_uniform_sets() -> void:
 # there). Reorder one side and the physics silently breaks.
 func _push_constants(h: float, pusher, clear_contact: bool) -> PackedByteArray:
 	var f := PackedFloat32Array()
-	f.resize(28)
+	f.resize(32)
 	var h2 := h * h
 	f[0] = h
 	f[1] = params.edge_compliance / h2
@@ -243,7 +259,11 @@ func _push_constants(h: float, pusher, clear_contact: bool) -> PackedByteArray:
 	f[24] = sp[3]
 	f[25] = 1.0 if clear_contact else 0.0
 	f[26] = float(groups)
-	f[27] = 0.0
+	f[27] = 1.0 if params.plastic_enabled else 0.0
+	f[28] = params.plastic_yield
+	f[29] = params.plastic_rate
+	f[30] = params.plastic_edge_yield
+	f[31] = 0.0
 	return f.to_byte_array()
 
 
@@ -262,6 +282,13 @@ func step(dt: float, pusher) -> void:
 			rd.compute_list_set_push_constant(cl, pc, pc.size())
 			rd.compute_list_dispatch(cl, groups, 1, 1)
 			rd.compute_list_add_barrier(cl)
+	# Once per frame on the settled positions: bake over-yield strain into the
+	# rest lengths/radii that solve reads next frame (no-op when disabled).
+	rd.compute_list_bind_compute_pipeline(cl, _pipelines["plasticity"])
+	rd.compute_list_bind_uniform_set(cl, _sets["plasticity"], 0)
+	rd.compute_list_set_push_constant(cl, pc_rest, pc_rest.size())
+	rd.compute_list_dispatch(cl, groups, 1, 1)
+	rd.compute_list_add_barrier(cl)
 	rd.compute_list_bind_compute_pipeline(cl, _pipelines["normals"])
 	rd.compute_list_bind_uniform_set(cl, _sets["normals"], 0)
 	rd.compute_list_set_push_constant(cl, pc_rest, pc_rest.size())
@@ -330,6 +357,9 @@ func reset() -> void:
 	rd.buffer_update(_buf.pos, 0, _pos_f.size() * 4, _pos_f.to_byte_array())
 	rd.buffer_update(_buf.prev, 0, _pos_f.size() * 4, _pos_f.to_byte_array())
 	rd.buffer_update(_buf.vel, 0, _vel_f.size() * 4, _vel_f.to_byte_array())
+	# Undo any baked plasticity, restoring the pristine rest shape.
+	rd.buffer_update(_buf.e_rest, 0, _e_rest_init.size(), _e_rest_init)
+	rd.buffer_update(_buf.rest_radii, 0, _rest_radii_init.size(), _rest_radii_init)
 	pos_v3 = rest.duplicate()
 	contact_force = 0.0
 

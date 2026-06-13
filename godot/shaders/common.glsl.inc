@@ -23,10 +23,14 @@ layout(push_constant, std430) uniform Params {
 	float damp_factor;      // f[21] precomputed 1 - damping * h
 	float rest_radius;      // f[22] target length for the shape constraint
 	float particle_count_f; // f[23]
-	float tool_rounding;    // f[24] corner radius for box / cylinder
-	float clear_contact;    // f[25] 1.0 on the first substep of a frame
-	float reduce_groups;    // f[26] number of workgroup partial sums
-	float _unused;          // f[27]
+	float tool_rounding;     // f[24] corner radius for box / cylinder
+	float clear_contact;     // f[25] 1.0 on the first substep of a frame
+	float reduce_groups;     // f[26] number of workgroup partial sums
+	float plastic_enabled;   // f[27] 1.0 to bake permanent deformation
+	float plastic_yield;     // f[28] radial strain below which deformation is elastic
+	float plastic_rate;      // f[29] fraction of over-yield strain baked per frame
+	float plastic_edge_yield; // f[30] edge strain below which deformation is elastic
+	float _unused;           // f[31]
 } P;
 
 uint particle_count() { return uint(P.particle_count_f + 0.5); }
