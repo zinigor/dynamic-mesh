@@ -100,6 +100,10 @@ func _build_ball() -> void:
 	ball_material = StandardMaterial3D.new()
 	ball_material.albedo_color = Color(0.82, 0.21, 0.3)
 	ball_material.roughness = 0.45
+	# A dent inverts local curvature, so the near crater wall becomes
+	# back-facing. Render double-sided or that wall gets culled and the
+	# opaque pusher shows straight through it.
+	ball_material.cull_mode = BaseMaterial3D.CULL_DISABLED
 	# Glossy lacquer layer, matching the three.js MeshPhysicalMaterial clearcoat.
 	ball_material.clearcoat_enabled = true
 	ball_material.clearcoat = 0.4
