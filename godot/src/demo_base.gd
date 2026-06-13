@@ -36,12 +36,12 @@ var _accumulator := 0.0
 
 
 func _ready() -> void:
-	var mesh: Dictionary = Icosphere.create(BALL_RADIUS, subdivisions)
+	var mesh: Dictionary = _create_mesh(false)
 	var gpu := SoftBodyGPU.new()
 	if gpu.setup(mesh.positions, mesh.indices):
 		solver = gpu
 	else:
-		mesh = Icosphere.create(BALL_RADIUS, maxi(subdivisions - 1, 2))
+		mesh = _create_mesh(true)  # lighter mesh for the GDScript fallback
 		solver = SoftBodyCPU.new()
 		solver.setup(mesh.positions, mesh.indices)
 	indices = mesh.indices
@@ -59,6 +59,12 @@ func _exit_tree() -> void:
 
 
 # --- hooks for subclasses --------------------------------------------------
+
+# The deformable body's rest mesh. Default is a sphere; override to supply a
+# different shape. `reduced` asks for a lighter mesh (the CPU fallback path).
+func _create_mesh(reduced: bool) -> Dictionary:
+	return Icosphere.create(BALL_RADIUS, (maxi(subdivisions - 1, 2) if reduced else subdivisions))
+
 
 func _demo_setup() -> void:
 	pass

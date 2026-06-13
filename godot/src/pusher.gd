@@ -15,6 +15,11 @@ const TYPE_IDS := {"box": 0, "cylinder": 1, "sphere": 2, "torus": 3}
 var type := "box"
 var origin := Vector3(0, 0, 3)
 var basis := Basis.IDENTITY  # columns are the local axes in world space
+var sphere_radius := 0.0     # > 0 overrides SHAPES.sphere.radius
+
+
+func _sphere_radius() -> float:
+	return sphere_radius if sphere_radius > 0.0 else float(SHAPES.sphere.radius)
 
 
 func set_transform(p: Vector3, b: Basis) -> void:
@@ -26,7 +31,7 @@ func bound_radius() -> float:
 	var s: Dictionary = SHAPES[type]
 	match type:
 		"sphere":
-			return s.radius
+			return _sphere_radius()
 		"cylinder":
 			return Vector2(s.radius, s.half_height).length() + s.rounding
 		"torus":
@@ -40,7 +45,7 @@ func tip_half_depth() -> float:
 	var s: Dictionary = SHAPES[type]
 	match type:
 		"sphere":
-			return s.radius
+			return _sphere_radius()
 		"cylinder":
 			return s.half_height + s.rounding
 		"torus":
@@ -54,7 +59,7 @@ func sdf(world_p: Vector3) -> float:
 	var s: Dictionary = SHAPES[type]
 	match type:
 		"sphere":
-			return lp.length() - s.radius
+			return lp.length() - _sphere_radius()
 		"cylinder":
 			var dr: float = Vector2(lp.x, lp.y).length() - s.radius
 			var dh: float = absf(lp.z) - s.half_height
@@ -73,7 +78,7 @@ func shape_params() -> PackedFloat32Array:
 	var s: Dictionary = SHAPES[type]
 	match type:
 		"sphere":
-			return PackedFloat32Array([s.radius, 0.0, 0.0, 0.0])
+			return PackedFloat32Array([_sphere_radius(), 0.0, 0.0, 0.0])
 		"cylinder":
 			return PackedFloat32Array([s.radius, s.half_height, 0.0, s.rounding])
 		"torus":

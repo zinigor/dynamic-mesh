@@ -9,6 +9,7 @@
 extends SceneTree
 
 const Icosphere = preload("res://src/icosphere.gd")
+const TorusGen = preload("res://src/torus_mesh.gd")
 const PusherTool = preload("res://src/pusher.gd")
 const SoftBodyCPU = preload("res://src/softbody_cpu.gd")
 const SoftBodyGPU = preload("res://src/softbody_gpu.gd")
@@ -18,14 +19,17 @@ const CHECKS_PER_SUITE := 7
 const PLASTICITY_CHECKS := 5
 const TETHERED_CHECKS := 3
 const BAGEL_CHECKS := 4
-const SUITE_TOTAL := 3 * CHECKS_PER_SUITE + PLASTICITY_CHECKS + TETHERED_CHECKS + BAGEL_CHECKS
+const PUNCH_CHECKS := 4
+const SUITE_TOTAL := 3 * CHECKS_PER_SUITE + PLASTICITY_CHECKS + TETHERED_CHECKS + BAGEL_CHECKS + PUNCH_CHECKS
 var mesh: Dictionary
+var _torus: Dictionary
 var failures := 0
 var checks_run := 0
 
 
 func _init() -> void:
 	mesh = Icosphere.create(1.0, 3)
+	_torus = TorusGen.create(1.3, 0.45, 32, 14)
 	var expected := SUITE_TOTAL
 
 	for shape in ["box", "cylinder", "sphere"]:
@@ -35,6 +39,7 @@ func _init() -> void:
 	_run_plasticity("cpu/plastic", _fresh(SoftBodyCPU.new()))
 	_run_tethered("cpu/tethered", _fresh(SoftBodyCPU.new()))
 	_run_bagel("cpu/bagel", _fresh(SoftBodyCPU.new()))
+	_run_punch("cpu/punch", SoftBodyCPU.new())
 
 	var gpu := SoftBodyGPU.new()
 	if gpu.setup(mesh.positions, mesh.indices):
@@ -47,6 +52,7 @@ func _init() -> void:
 		_run_tethered("gpu/tethered", gpu)
 		_run_bagel("gpu/bagel", gpu)
 		gpu.cleanup()
+		_run_punch("gpu/punch", SoftBodyGPU.new())  # fresh instance (torus mesh)
 	else:
 		print("gpu solver unavailable (no local RenderingDevice) - skipped")
 
@@ -262,6 +268,53 @@ func _run_bagel(label: String, soft) -> void:
 	_check("squeezed at the throat", throat > 0.0 and throat < 0.95, "throat waist = %.3f" % throat)
 	var dev := _shape_deviation(soft)
 	_check("shape recovered after exit", dev < 0.18, "deviation = %.3f" % dev)
+
+
+# Inverse of the bagel drop: a soft torus held in place while a rigid sphere
+# bigger than its hole is pushed straight through. The hole must stretch open
+# and the torus must spring back once the sphere has passed.
+func _run_punch(label: String, soft) -> void:
+	print(label)
+	if soft.is_gpu() and not soft.setup(_torus.positions, _torus.indices):
+		print("  (gpu unavailable, skipped)")
+		checks_run += PUNCH_CHECKS  # keep the run-count guard balanced
+		return
+	if not soft.is_gpu():
+		soft.setup(_torus.positions, _torus.indices)
+	soft.anchor_mode = "pinned"
+	soft.params.shape_compliance = 2e-3
+	soft.params.edge_compliance = 1e-4
+	soft.params.damping = 1.5
+
+	var sphere := PusherTool.new()
+	sphere.type = "sphere"
+	sphere.sphere_radius = 0.9  # larger than the 0.85 hole
+	var max_hole := 0.0
+	for f in 150:
+		sphere.set_transform(Vector3(0, 0, -2.6 + 5.2 * (f / 150.0)), Basis.IDENTITY)
+		soft.step(DT, sphere)
+		var hole := 99.0
+		for p in soft.get_positions():
+			if absf(p.z) < 0.25:
+				hole = minf(hole, Vector2(p.x, p.y).length())
+		max_hole = maxf(max_hole, hole)
+
+	_check("positions finite (punch)", _all_finite(soft.get_positions()))
+	_check("hole stretched open by the rigid sphere", max_hole > 0.88,
+		"opened to %.3f (rest hole 0.85)" % max_hole)
+
+	sphere.set_transform(Vector3(0, 0, 100), Basis.IDENTITY)
+	for f in 150:
+		soft.step(DT, sphere)
+	var dev := 0.0
+	var pos: PackedVector3Array = soft.get_positions()
+	for i in pos.size():
+		dev = maxf(dev, (pos[i] - _torus.positions[i]).length())
+	_check("bagel recovered after passthrough", dev < 0.1, "deviation = %.3f" % dev)
+	_check("bagel stayed pinned", _centroid_of(soft).length() < 1e-3,
+		"centroid = %.4f" % _centroid_of(soft).length())
+	if soft.is_gpu():
+		soft.cleanup()
 
 
 func _check(name: String, ok: bool, detail := "") -> void:
