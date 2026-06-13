@@ -1,13 +1,21 @@
 # dynamic-mesh
 
-Real-time mesh deformation demo: a fixed rubber ball that deforms under a
-shaped pusher tool and springs back when released. Two implementations of
-the same XPBD physics model:
+Real-time soft-body deformation built on an XPBD solver that runs in **Vulkan
+compute shaders** (Godot 4.5) with a GDScript CPU fallback. A separate
+three.js + pure-JS prototype implements the same model in the browser.
 
-- **`godot/`** — Godot 4.5, physics in **Vulkan compute shaders** (GLSL via
-  `RenderingDevice`), with a GDScript CPU fallback. The primary version.
-- **`web/`** — three.js + pure-JS solver, zero install, runs in any browser.
-  The original prototype; physics on CPU.
+- **`godot/`** — the primary version. A launcher menu picks between three
+  demos (below).
+- **`web/`** — three.js + pure-JS solver, zero install. The original
+  single-interaction prototype.
+
+## Demos (Godot)
+
+| Demo | What it shows |
+|---|---|
+| **Push** | A fixed ball you poke with a box/cylinder/sphere tool. Elastic dents, plus optional **plasticity** — permanent, tool-shaped dents. |
+| **Demo A — tethered ball** | A ball on a spring. The tool shoves it bodily away (an incompressible ball won't translate from a surface poke alone, so the body's bounding sphere is repelled from the tool); a spring pulls it home, capped by a hard travel limit. |
+| **Demo B — bagel squeeze** | A ball dropped under gravity through a torus whose hole is smaller than the ball. It deforms to squeeze through the constriction and springs back to a sphere below, then loops. |
 
 ## Godot version
 
@@ -21,18 +29,17 @@ unzip godot.zip && mv Godot_v4.5-stable_linux.x86_64 godot && rm godot.zip
 cd ..
 ```
 
-Then run:
+Then run (opens the launcher menu):
 
 ```sh
 tools/godot --path godot
 ```
 
-Move the mouse to aim, **hold the left button to push**, release to retract.
-Right-drag orbits, wheel zooms. The panel switches the pusher shape
-(box / cylinder / sphere) and tunes softness, shape memory, inflation,
-damping, and substeps. The HUD shows which solver is active.
+Common controls: right-drag orbits, wheel zooms, `← menu` returns. In Push and
+Demo A, **hold the left button** to drive the tool. Each demo's panel exposes
+its own tuning. The HUD shows which solver is active.
 
-At startup the demo creates a local `RenderingDevice`; if compute is
+At startup each demo creates a local `RenderingDevice`; if compute is
 available the GPU solver runs at icosphere subdivision 4 (2562 particles),
 otherwise the GDScript CPU solver runs at subdivision 3.
 
@@ -43,12 +50,13 @@ tools/godot --headless --path godot -s res://test/sim_test.gd   # CPU only
 tools/godot --path godot -s res://test/sim_test.gd              # CPU + GPU
 ```
 
-The suite presses each pusher shape into the ball and asserts, for both
-solvers: an imprint forms, volume is conserved (the ball bulges elsewhere),
-the ball stays pinned, contact force is reported, and the shape recovers
-elastically after retraction. 42 checks. (The GPU half needs a display
-session — Godot disables local RenderingDevices in `--headless`. A NVIDIA
-driver teardown crash *after* `RESULT:` is cosmetic.)
+**66 checks**, cross-validated CPU vs GPU. Per pusher shape: imprint forms,
+volume conserved, ball pinned, off-axis bulge, contact force, elastic
+recovery. Plus: a permanent/stable plastic dent; the tethered ball reaches
+and respects its travel limit and returns home; the bagel ball passes
+through, squeezes at the throat, and recovers its shape. (The GPU half needs
+a display session — Godot disables local RenderingDevices in `--headless`. A
+NVIDIA driver teardown crash *after* `RESULT:` is cosmetic.)
 
 ## Web version
 
@@ -67,11 +75,21 @@ particles (small-steps: ~10 substeps/frame, one constraint iteration each):
 | Edge distance (compliant) | rubber skin / membrane stiffness |
 | Mesh volume (hard) | internal air pressure — a poke bulges the rest of the ball instead of denting it locally |
 | Radial spokes to rest center (compliant) | bending-stiffness proxy; without it a membrane has a second stable "popped-in" dimple state and won't fully recover |
-| SDF contact projection | vertices inside the pusher's signed distance field are projected to its surface, so the imprint takes the tool's shape |
+| SDF contact projection | vertices inside a collider's signed distance field are projected to its surface, so the imprint takes the tool's shape. Colliders: rounded box / cylinder / sphere / torus |
 
-Plus two rigid-mode projections that keep the ball "fixed": the center of
-mass is pinned, and rigid angular velocity is projected out (the constraint
-set is rotation-invariant, so contact slip would otherwise spin the ball).
+The radial shape constraint is measured from the **current center of mass**,
+not the world origin — otherwise a translating body (Demo A/B) gets tethered
+back to the origin. Layered on top:
+
+- **Plasticity** — once per frame each rest length / radius flows toward its
+  deformed value, but only for strain beyond a yield deadband, so dents past
+  the yield become permanent (`shaders/plasticity.glsl`).
+- **Anchor modes** — `pinned` (hard-lock COM, the default), `spring` (COM on a
+  spring with a hard travel limit + bounding-sphere repulsion from the
+  collider), or `free` (moves under gravity). Rigid angular velocity is
+  projected out in all modes (the constraint set is rotation-invariant).
+- **Compressibility** — the volume constraint takes an optional compliance
+  (0 = incompressible air; higher lets the ball squish).
 
 ### GPU mapping (godot/shaders/)
 
@@ -84,9 +102,16 @@ frame. Differences from the CPU reference, both deliberate:
 
 - Edge constraints are Jacobi (parallel, under-relaxed ω=0.5) instead of
   Gauss-Seidel — no data races without graph coloring.
-- The center-of-mass / rotation projections run once per frame on the CPU
-  after readback (the readback must happen anyway to update the ArrayMesh),
-  instead of per substep.
+- The anchor (COM pin / spring / gravity), rotation projection, and
+  body-repulsion run once per frame on the CPU after readback (the readback
+  must happen anyway to update the ArrayMesh), instead of per substep.
+
+The whole frame's parameters ride in a single push constant. Godot caps push
+constants at **128 bytes**, so the block is exactly 8 std430 `vec4` slots /
+32 floats (`shaders/common.glsl.inc`) — and `softbody_gpu.gd::_push_constants`
+must pack them in byte-identical order. Fitting the per-frame center of mass
+in meant hardcoding the Jacobi ω, computing the reduction group count
+in-shader, and clearing the contact buffer CPU-side.
 
 ### Performance (RTX 3090)
 
@@ -104,15 +129,21 @@ move the COM reduction into a kernel, or port the orchestration to C# /
 GDExtension. The physics itself already scales — constraint work per
 particle is constant.
 
-Deliberate non-goals, per the original scope: no self-collision, no
-plasticity (purely elastic), no gravity, single interaction only.
+Deliberate non-goals: no self-collision, single deformable body per scene.
+
+> Note: in a headless / non-display agent context the window renders very
+> slowly while the compute solver stays fast; on a normal desktop session
+> the demos run at 60 fps.
 
 ## Layout
 
 - `godot/src/softbody_gpu.gd` — Vulkan compute orchestration
 - `godot/src/softbody_cpu.gd` — GDScript reference/fallback solver
 - `godot/shaders/*.glsl` — XPBD kernels (`common.glsl.inc` is prepended)
-- `godot/src/{icosphere,pusher,main}.gd` — mesh gen, SDF tool, scene/input
-- `godot/test/sim_test.gd` — headless checks for both solvers
+- `godot/src/icosphere.gd`, `pusher.gd` — mesh gen, SDF colliders
+- `godot/src/demo_base.gd` — shared scene/camera/loop scaffolding
+- `godot/src/{main,demo_tethered,demo_bagel}.gd` — the three demos
+- `godot/src/launcher.gd` — demo menu
+- `godot/test/sim_test.gd` — 66 headless checks for both solvers
 - `web/` — the three.js prototype
 - `tools/godot` — Godot 4.5 Linux binary (gitignored; fetch per "Godot version")

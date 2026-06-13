@@ -170,6 +170,11 @@ func _build_ui() -> void:
 	vbox.custom_minimum_size.x = 230
 	panel.add_child(vbox)
 
+	var menu := Button.new()
+	menu.text = "← menu"
+	menu.pressed.connect(func(): get_tree().change_scene_to_file("res://launcher.tscn"))
+	vbox.add_child(menu)
+
 	var shape_pick := OptionButton.new()
 	for s in ["box", "cylinder", "sphere"]:
 		shape_pick.add_item(s)
