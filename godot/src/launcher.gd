@@ -23,7 +23,8 @@ func _ready() -> void:
 
 	_add(box, "Push  ·  elastic dents + plasticity", "res://main.tscn")
 	_add(box, "Demo A  ·  tethered ball (push & return)", "res://demo_tethered.tscn")
-	_add(box, "Demo B  ·  squeeze through a bagel", "res://demo_bagel.tscn")
+	_add(box, "Demo B  ·  squeeze a ball through a bagel", "res://demo_bagel.tscn")
+	_add(box, "Demo C  ·  punch through a flexible bagel", "res://demo_punch.tscn")
 
 
 func _add(box: VBoxContainer, text: String, scene: String) -> void:

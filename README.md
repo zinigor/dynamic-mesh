@@ -4,7 +4,7 @@ Real-time soft-body deformation built on an XPBD solver that runs in **Vulkan
 compute shaders** (Godot 4.5) with a GDScript CPU fallback. A separate
 three.js + pure-JS prototype implements the same model in the browser.
 
-- **`godot/`** — the primary version. A launcher menu picks between three
+- **`godot/`** — the primary version. A launcher menu picks between four
   demos (below).
 - **`web/`** — three.js + pure-JS solver, zero install. The original
   single-interaction prototype.
@@ -16,6 +16,7 @@ three.js + pure-JS prototype implements the same model in the browser.
 | **Push** | A fixed ball you poke with a box/cylinder/sphere tool. Elastic dents, plus optional **plasticity** — permanent, tool-shaped dents. |
 | **Demo A — tethered ball** | A ball on a spring. The tool shoves it bodily away (an incompressible ball won't translate from a surface poke alone, so the body's bounding sphere is repelled from the tool); a spring pulls it home, capped by a hard travel limit. |
 | **Demo B — bagel squeeze** | A ball dropped under gravity through a torus whose hole is smaller than the ball. It deforms to squeeze through the constriction and springs back to a sphere below, then loops. |
+| **Demo C — punch through** | The inverse of B: the bagel is now the *flexible* body (a soft torus, fixed in place) and a rigid sphere larger than the hole is pushed straight through one axis, stretching the hole open and letting it spring back on the far side. |
 
 ## Godot version
 
@@ -50,11 +51,13 @@ tools/godot --headless --path godot -s res://test/sim_test.gd   # CPU only
 tools/godot --path godot -s res://test/sim_test.gd              # CPU + GPU
 ```
 
-**66 checks**, cross-validated CPU vs GPU. Per pusher shape: imprint forms,
+**74 checks**, cross-validated CPU vs GPU. Per pusher shape: imprint forms,
 volume conserved, ball pinned, off-axis bulge, contact force, elastic
 recovery. Plus: a permanent/stable plastic dent; the tethered ball reaches
 and respects its travel limit and returns home; the bagel ball passes
-through, squeezes at the throat, and recovers its shape. (The GPU half needs
+through, squeezes at the throat, and recovers its shape; and a rigid sphere
+punches through a soft torus, stretching its hole open and springing back.
+(The GPU half needs
 a display session — Godot disables local RenderingDevices in `--headless`. A
 NVIDIA driver teardown crash *after* `RESULT:` is cosmetic.)
 
@@ -140,10 +143,10 @@ Deliberate non-goals: no self-collision, single deformable body per scene.
 - `godot/src/softbody_gpu.gd` — Vulkan compute orchestration
 - `godot/src/softbody_cpu.gd` — GDScript reference/fallback solver
 - `godot/shaders/*.glsl` — XPBD kernels (`common.glsl.inc` is prepended)
-- `godot/src/icosphere.gd`, `pusher.gd` — mesh gen, SDF colliders
+- `godot/src/icosphere.gd`, `torus_mesh.gd`, `pusher.gd` — mesh gen, SDF colliders
 - `godot/src/demo_base.gd` — shared scene/camera/loop scaffolding
-- `godot/src/{main,demo_tethered,demo_bagel}.gd` — the three demos
+- `godot/src/{main,demo_tethered,demo_bagel,demo_punch}.gd` — the four demos
 - `godot/src/launcher.gd` — demo menu
-- `godot/test/sim_test.gd` — 66 headless checks for both solvers
+- `godot/test/sim_test.gd` — 74 headless checks for both solvers
 - `web/` — the three.js prototype
 - `tools/godot` — Godot 4.5 Linux binary (gitignored; fetch per "Godot version")
