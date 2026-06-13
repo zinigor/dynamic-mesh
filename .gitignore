@@ -1,0 +1,15 @@
+# Vendored Godot editor binary (~130 MB) — fetch separately, see README.
+/tools/godot
+
+# Godot editor/filesystem cache (regenerated on open).
+/godot/.godot/
+
+# Import sidecars for our raw-GLSL compute shaders. We load these via
+# FileAccess and compile them ourselves, so Godot's RDShaderFile import is
+# unused (and currently fails on the //INCLUDE_COMMON files); its generated
+# sidecars are just litter.
+/godot/shaders/*.import
+
+# OS / editor noise.
+*~
+.DS_Store
