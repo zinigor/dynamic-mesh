@@ -14,7 +14,7 @@ void main() {
 	uint i = gl_GlobalInvocationID.x;
 	if (i >= particle_count()) return;
 
-	uint group_count = uint(P.reduce_groups + 0.5);
+	uint group_count = reduce_groups();
 	float volume = 0.0;
 	float grad_sq_sum = 0.0;
 	for (uint g = 0u; g < group_count; g++) {
@@ -25,7 +25,7 @@ void main() {
 	uint base = i * 3u;
 	vec3 p = vec3(positions[base], positions[base + 1u], positions[base + 2u]);
 	if (grad_sq_sum > 1e-12) {
-		float lambda = -(volume - P.volume_target) / grad_sq_sum;
+		float lambda = -(volume - P.volume_target) / (grad_sq_sum + P.volume_alpha);
 		p += lambda * vec3(gradients[base], gradients[base + 1u], gradients[base + 2u]);
 	}
 

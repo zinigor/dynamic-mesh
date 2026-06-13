@@ -18,6 +18,7 @@ var params := {
 	"plastic_yield": 0.06,        # radial strain (fraction of radius) before flow
 	"plastic_rate": 0.3,          # over-yield strain baked per frame
 	"plastic_edge_yield": 0.06,
+	"volume_compliance": 0.0,     # 0 = incompressible; raise to let it squish
 }
 
 var num_particles: int
@@ -36,6 +37,17 @@ var rest_radius: float             # reference radius, for plasticity clamping
 var contact_force := 0.0
 var _rest_lengths_init: PackedFloat32Array
 var _rest_radii_init: PackedFloat32Array
+
+# Whole-body anchoring (see softbody_gpu.gd for the mode semantics).
+var anchor_mode := "pinned"
+var anchor_origin := Vector3.ZERO
+var anchor_stiffness := 30.0
+var anchor_damping := 6.0
+var anchor_limit := 0.6
+var gravity := Vector3.ZERO
+var remove_rotation := true
+var body_center := Vector3.ZERO
+var _last_collider = null
 
 
 func setup(positions: PackedVector3Array, mesh_indices: PackedInt32Array) -> bool:
@@ -76,6 +88,7 @@ func setup(positions: PackedVector3Array, mesh_indices: PackedInt32Array) -> boo
 	rest_radius = rest_radii[0]
 	_rest_lengths_init = rest_lengths.duplicate()
 	_rest_radii_init = rest_radii.duplicate()
+	anchor_origin = rest_center
 
 	rest_volume = volume()
 	return true
@@ -109,12 +122,15 @@ func _centroid() -> Vector3:
 
 
 func step(dt: float, pusher) -> void:
+	_last_collider = pusher
+	body_center = _centroid()  # shape constraint measured from the COM
 	var substeps: int = params.substeps
 	var h := dt / substeps
 	var impulse := 0.0
 	for s in substeps:
 		impulse += _substep(h, pusher)
 	contact_force = impulse / (dt * dt / substeps)
+	_apply_anchor(dt)
 	if params.plastic_enabled:
 		_apply_plasticity()
 
@@ -126,7 +142,7 @@ func _apply_plasticity() -> void:
 	var r_yield: float = params.plastic_yield
 	var e_yield: float = params.plastic_edge_yield
 	for i in num_particles:
-		var radius := (pos[i] - rest_center).length()
+		var radius := (pos[i] - body_center).length()
 		rest_radii[i] = clampf(_flow(rest_radii[i], radius, r_yield, rate),
 			0.25 * rest_radius, 1.3 * rest_radius)
 	for e in rest_lengths.size():
@@ -151,13 +167,11 @@ func _substep(h: float, pusher) -> float:
 	_solve_shape(h)
 	_solve_volume(h)
 	var impulse := _solve_contacts(pusher) if pusher != null else 0.0
-	_fix_center()
 
 	var damp := maxf(0.0, 1.0 - params.damping * h)
 	var inv_h := 1.0 / h
 	for i in num_particles:
 		vel[i] = (pos[i] - prev[i]) * inv_h * damp
-	_remove_rigid_rotation()
 	return impulse
 
 
@@ -179,14 +193,14 @@ func _solve_shape(h: float) -> void:
 	var alpha: float = params.shape_compliance / (h * h)
 	var scale := 1.0 / (1.0 + alpha)
 	for i in num_particles:
-		var d := pos[i] - rest_center
+		var d := pos[i] - body_center
 		var len := d.length()
 		if len < 1e-9:
 			continue
 		pos[i] += d * (-(len - rest_radii[i]) * scale / len)
 
 
-func _solve_volume(_h: float) -> void:
+func _solve_volume(h: float) -> void:
 	grad.fill(Vector3.ZERO)
 	var v := 0.0
 	for t in range(0, indices.size(), 3):
@@ -202,7 +216,8 @@ func _solve_volume(_h: float) -> void:
 		grad[k] += p.cross(q) / 6.0
 	v /= 6.0
 	var c: float = v - rest_volume * params.pressure
-	var denom := 0.0
+	var alpha: float = params.volume_compliance / (h * h)
+	var denom := alpha
 	for i in num_particles:
 		denom += grad[i].length_squared()
 	if denom < 1e-12:
@@ -237,26 +252,92 @@ func _solve_contacts(pusher) -> float:
 	return impulse
 
 
-func _fix_center() -> void:
-	var d := _centroid() - rest_center
+# Whole-body anchoring, gravity, and rigid-rotation removal, once per frame.
+# Mirrors softbody_gpu.gd::_apply_anchor.
+func _apply_anchor(dt: float) -> void:
+	var com := _centroid()
+	var com_vel := Vector3.ZERO
 	for i in num_particles:
-		pos[i] -= d
+		com_vel += vel[i]
+	com_vel /= num_particles
+
+	match anchor_mode:
+		"pinned":
+			var shift := anchor_origin - com
+			for i in num_particles:
+				pos[i] += shift
+		"spring":
+			var d := com - anchor_origin
+			var dv := (-anchor_stiffness * d - anchor_damping * com_vel) * dt
+			for i in num_particles:
+				vel[i] += dv
+			com_vel += dv
+			# Body repulsion (see softbody_gpu.gd::_collider_push).
+			var push := _collider_push(com)
+			if push != Vector3.ZERO:
+				com += push
+				var nrm := push.normalized()
+				var inward: float = -com_vel.dot(nrm)
+				for i in num_particles:
+					pos[i] += push
+					if inward > 0.0:
+						vel[i] += nrm * inward
+			d = com - anchor_origin
+			if d.length() > anchor_limit:
+				var shift := d.normalized() * anchor_limit - d
+				for i in num_particles:
+					pos[i] += shift
+		"free":
+			pass
+
+	if gravity != Vector3.ZERO:
+		for i in num_particles:
+			vel[i] += gravity * dt
+
+	if remove_rotation:
+		_remove_rotation(com)
 
 
-# The constraint set is rotation-invariant; project out rigid angular
-# velocity so contact slip cannot spin the pinned ball.
-func _remove_rigid_rotation() -> void:
+# Shift to keep the body's bounding sphere out of the collider (see GPU twin).
+func _collider_push(center: Vector3) -> Vector3:
+	if _last_collider == null:
+		return Vector3.ZERO
+	var dist: float = _last_collider.sdf(center)
+	if dist >= rest_radius:
+		return Vector3.ZERO
+	var e := 1e-3
+	var n := Vector3(
+		_last_collider.sdf(center + Vector3(e, 0, 0)) - _last_collider.sdf(center - Vector3(e, 0, 0)),
+		_last_collider.sdf(center + Vector3(0, e, 0)) - _last_collider.sdf(center - Vector3(0, e, 0)),
+		_last_collider.sdf(center + Vector3(0, 0, e)) - _last_collider.sdf(center - Vector3(0, 0, e)))
+	var nl := n.length()
+	if nl < 1e-9:
+		return Vector3.ZERO
+	return (n / nl) * (rest_radius - dist)
+
+
+# Project out rigid angular velocity about `center`.
+func _remove_rotation(center: Vector3) -> void:
 	var l := Vector3.ZERO
 	var i_sum := 0.0
 	for i in num_particles:
-		var r := pos[i] - rest_center
+		var r := pos[i] - center
 		l += r.cross(vel[i])
 		i_sum += r.length_squared()
 	if i_sum < 1e-12:
 		return
 	var w := l / ((2.0 / 3.0) * i_sum)  # spherical-shell inertia approximation
 	for i in num_particles:
-		vel[i] -= w.cross(pos[i] - rest_center)
+		vel[i] -= w.cross(pos[i] - center)
+
+
+# Teleport the body so its center of mass sits at `target`, at rest.
+func set_center(target: Vector3) -> void:
+	var shift := target - _centroid()
+	for i in num_particles:
+		pos[i] += shift
+		prev[i] = pos[i]
+		vel[i] = Vector3.ZERO
 
 
 func get_positions() -> PackedVector3Array:

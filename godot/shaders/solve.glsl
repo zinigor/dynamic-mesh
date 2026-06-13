@@ -37,15 +37,18 @@ void main() {
 	}
 	//p += correction * P.jacobi_omega * (((i & 1u) == 0u) ? 1.0 : 0.25);
 	//p += correction * P.jacobi_omega * ((read_pos(i).y > 0.0) ? 1.0 : 0.25);
-	p += correction * P.jacobi_omega;
+	p += correction * JACOBI_OMEGA;
 
-	// Radial shape constraint: spring toward this vertex's rest distance
-	// from the ball center (bending-stiffness proxy / shape memory). The rest
-	// distance is per-vertex so plasticity can shrink it into a permanent dent.
-	float radial_length = length(p);
+	// Radial shape constraint: spring toward this vertex's rest distance from
+	// the body center (bending-stiffness proxy / shape memory). Measured from
+	// the center of mass so a translating body keeps its shape rather than
+	// being pulled back to the world origin. Per-vertex so plasticity can
+	// shrink it into a permanent dent.
+	vec3 radial = p - P.body_center;
+	float radial_length = length(radial);
 	if (radial_length > 1e-9) {
 		float radial_stretch = radial_length - rest_radii[i];
-		p -= p * (radial_stretch / ((1.0 + P.shape_alpha) * radial_length));
+		p -= radial * (radial_stretch / ((1.0 + P.shape_alpha) * radial_length));
 	}
 
 	positions_out[i * 3u] = p.x;

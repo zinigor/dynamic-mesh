@@ -24,6 +24,7 @@ var params := {
 	"plastic_yield": 0.06,        # radial strain (fraction of radius) before flow
 	"plastic_rate": 0.3,          # over-yield strain baked per frame
 	"plastic_edge_yield": 0.06,
+	"volume_compliance": 0.0,     # 0 = incompressible; raise to let it squish
 }
 
 var rd: RenderingDevice
@@ -37,6 +38,20 @@ var rest_radius: float
 var contact_force := 0.0
 var device_name := ""
 
+# Whole-body anchoring, applied once per frame on the readback mirror.
+#   "pinned" — hard-lock the center of mass to anchor_origin (default).
+#   "spring" — let it translate, pulled home by a spring, clamped to a limit.
+#   "free"   — no constraint (the body falls / moves freely under gravity).
+var anchor_mode := "pinned"
+var anchor_origin := Vector3.ZERO
+var anchor_stiffness := 30.0   # spring acceleration per unit displacement
+var anchor_damping := 6.0      # damping on the center-of-mass velocity
+var anchor_limit := 0.6        # max center-of-mass displacement (spring mode)
+var gravity := Vector3.ZERO
+var remove_rotation := true
+var body_center := Vector3.ZERO  # COM the shape constraint is measured from
+var _last_collider = null      # set each step(), used for body repulsion
+
 var pos_v3: PackedVector3Array     # CPU mirror, updated after each step
 var nrm_v3: PackedVector3Array
 var _pos_f: PackedFloat32Array
@@ -48,6 +63,7 @@ var _pipelines := {}  # name -> RID
 var _sets := {}       # name -> RID
 var _e_rest_init: PackedByteArray     # pristine rest lengths, for reset()
 var _rest_radii_init: PackedByteArray # pristine rest radii, for reset()
+var _zero_contact: PackedByteArray    # zeros to clear the contact buffer
 
 
 func is_gpu() -> bool:
@@ -74,6 +90,7 @@ func setup(positions: PackedVector3Array, mesh_indices: PackedInt32Array) -> boo
 	rest_center /= num_particles
 	rest_radius = (positions[0] - rest_center).length()
 	rest_volume = _mesh_volume(positions)
+	anchor_origin = rest_center
 
 	_pos_f = _flatten(positions)
 	_vel_f = PackedFloat32Array()
@@ -170,6 +187,7 @@ func _create_buffers() -> void:
 	zeros3.resize(num_particles * 3)
 	var zeros1 := PackedFloat32Array()
 	zeros1.resize(num_particles)
+	_zero_contact = zeros1.to_byte_array()
 	var zeros_partials := PackedFloat32Array()
 	zeros_partials.resize(groups * 2)
 
@@ -223,7 +241,7 @@ func _uniforms(bufs: Array) -> Array:
 
 func _create_uniform_sets() -> void:
 	var bindings := {
-		"integrate": ["pos", "prev", "vel", "contact"],
+		"integrate": ["pos", "prev", "vel"],
 		"solve": ["pos", "pos_tmp", "e_offs", "e_nbrs", "e_rest", "rest_radii"],
 		"volume_pre": ["pos_tmp", "t_offs", "t_pairs", "grad", "partials"],
 		"volume_apply": ["pos_tmp", "grad", "partials", "contact"],
@@ -236,46 +254,56 @@ func _create_uniform_sets() -> void:
 
 
 # BINARY CONTRACT: the float order here must match the named fields of the
-# push-constant block in shaders/common.glsl.inc (each f[N] is annotated
-# there). Reorder one side and the physics silently breaks.
-func _push_constants(h: float, pusher, clear_contact: bool) -> PackedByteArray:
+# push-constant block in shaders/common.glsl.inc (8 std430 vec4 slots, each
+# f[N] annotated there). Reorder one side and the physics silently breaks.
+func _push_constants(h: float, pusher) -> PackedByteArray:
 	var f := PackedFloat32Array()
 	f.resize(32)
 	var h2 := h * h
+	var sp: PackedFloat32Array = pusher.shape_params()
+	# slot 0
 	f[0] = h
 	f[1] = params.edge_compliance / h2
 	f[2] = params.shape_compliance / h2
-	f[3] = params.jacobi_omega
-	var sp: PackedFloat32Array = pusher.shape_params()
+	f[3] = params.volume_compliance / h2
+	# slot 1: pusher origin + type
 	f[4] = pusher.origin.x; f[5] = pusher.origin.y; f[6] = pusher.origin.z
 	f[7] = float(pusher.TYPE_IDS[pusher.type])
+	# slots 2-4: tool axes + shape params
 	f[8] = pusher.basis.x.x; f[9] = pusher.basis.x.y; f[10] = pusher.basis.x.z; f[11] = sp[0]
 	f[12] = pusher.basis.y.x; f[13] = pusher.basis.y.y; f[14] = pusher.basis.y.z; f[15] = sp[1]
 	f[16] = pusher.basis.z.x; f[17] = pusher.basis.z.y; f[18] = pusher.basis.z.z; f[19] = sp[2]
-	f[20] = rest_volume * params.pressure
-	f[21] = maxf(0.0, 1.0 - params.damping * h)
-	f[22] = rest_radius
-	f[23] = float(num_particles)
-	f[24] = sp[3]
-	f[25] = 1.0 if clear_contact else 0.0
-	f[26] = float(groups)
-	f[27] = 1.0 if params.plastic_enabled else 0.0
-	f[28] = params.plastic_yield
-	f[29] = params.plastic_rate
-	f[30] = params.plastic_edge_yield
-	f[31] = 0.0
+	# slot 5: body center + tool rounding
+	f[20] = body_center.x; f[21] = body_center.y; f[22] = body_center.z; f[23] = sp[3]
+	# slot 6
+	f[24] = rest_volume * params.pressure
+	f[25] = maxf(0.0, 1.0 - params.damping * h)
+	f[26] = rest_radius
+	f[27] = float(num_particles)
+	# slot 7: plasticity
+	f[28] = 1.0 if params.plastic_enabled else 0.0
+	f[29] = params.plastic_yield
+	f[30] = params.plastic_rate
+	f[31] = params.plastic_edge_yield
 	return f.to_byte_array()
 
 
 func step(dt: float, pusher) -> void:
+	_last_collider = pusher
+	# Track the center of mass (one frame stale) for the shape constraint.
+	var bc := Vector3.ZERO
+	for i in num_particles:
+		bc += pos_v3[i]
+	body_center = bc / num_particles
 	var substeps: int = params.substeps
 	var h := dt / substeps
-	var pc_first := _push_constants(h, pusher, true)
-	var pc_rest := _push_constants(h, pusher, false)
+	var pc := _push_constants(h, pusher)
+	# Contact accumulates over the frame's substeps; clear it up front (the
+	# integrate kernel used to, but the clear flag was dropped to save space).
+	rd.buffer_update(_buf.contact, 0, _zero_contact.size(), _zero_contact)
 
 	var cl := rd.compute_list_begin()
 	for s in substeps:
-		var pc := pc_first if s == 0 else pc_rest
 		for name in ["integrate", "solve", "volume_pre", "volume_apply", "velocity"]:
 			rd.compute_list_bind_compute_pipeline(cl, _pipelines[name])
 			rd.compute_list_bind_uniform_set(cl, _sets[name], 0)
@@ -286,12 +314,12 @@ func step(dt: float, pusher) -> void:
 	# rest lengths/radii that solve reads next frame (no-op when disabled).
 	rd.compute_list_bind_compute_pipeline(cl, _pipelines["plasticity"])
 	rd.compute_list_bind_uniform_set(cl, _sets["plasticity"], 0)
-	rd.compute_list_set_push_constant(cl, pc_rest, pc_rest.size())
+	rd.compute_list_set_push_constant(cl, pc, pc.size())
 	rd.compute_list_dispatch(cl, groups, 1, 1)
 	rd.compute_list_add_barrier(cl)
 	rd.compute_list_bind_compute_pipeline(cl, _pipelines["normals"])
 	rd.compute_list_bind_uniform_set(cl, _sets["normals"], 0)
-	rd.compute_list_set_push_constant(cl, pc_rest, pc_rest.size())
+	rd.compute_list_set_push_constant(cl, pc, pc.size())
 	rd.compute_list_dispatch(cl, groups, 1, 1)
 	rd.compute_list_end()
 	rd.submit()
@@ -302,7 +330,7 @@ func step(dt: float, pusher) -> void:
 	var nrm_f := rd.buffer_get_data(_buf.normals).to_float32_array()
 	var contact_f := rd.buffer_get_data(_buf.contact).to_float32_array()
 
-	_fix_center_and_rotation()
+	_apply_anchor(dt)
 	rd.buffer_update(_buf.pos, 0, _pos_f.size() * 4, _pos_f.to_byte_array())
 	rd.buffer_update(_buf.vel, 0, _vel_f.size() * 4, _vel_f.to_byte_array())
 
@@ -314,26 +342,93 @@ func step(dt: float, pusher) -> void:
 	contact_force = impulse * substeps / (dt * dt)
 
 
-# Center-of-mass pin and rigid angular velocity removal, once per frame on
-# the readback mirror (see header comment).
-func _fix_center_and_rotation() -> void:
+# Whole-body anchoring, gravity, and rigid-rotation removal, once per frame on
+# the readback mirror (see header comment). Operates on the flat _pos_f/_vel_f
+# the caller re-uploads.
+func _apply_anchor(dt: float) -> void:
 	var p := _pos_f
 	var v := _vel_f
 	var n := num_particles
-	var cx := 0.0; var cy := 0.0; var cz := 0.0
+	var com := Vector3.ZERO
+	var com_vel := Vector3.ZERO
 	for i in range(0, p.size(), 3):
-		cx += p[i]; cy += p[i + 1]; cz += p[i + 2]
-	cx = cx / n - rest_center.x
-	cy = cy / n - rest_center.y
-	cz = cz / n - rest_center.z
-	for i in range(0, p.size(), 3):
-		p[i] -= cx; p[i + 1] -= cy; p[i + 2] -= cz
+		com += Vector3(p[i], p[i + 1], p[i + 2])
+		com_vel += Vector3(v[i], v[i + 1], v[i + 2])
+	com /= n
+	com_vel /= n
 
+	match anchor_mode:
+		"pinned":
+			var shift := anchor_origin - com
+			for i in range(0, p.size(), 3):
+				p[i] += shift.x; p[i + 1] += shift.y; p[i + 2] += shift.z
+		"spring":
+			# Spring + damping act only on the rigid translation mode: add a
+			# uniform velocity delta, leaving the deformation untouched.
+			var d := com - anchor_origin
+			var dv := (-anchor_stiffness * d - anchor_damping * com_vel) * dt
+			for i in range(0, p.size(), 3):
+				v[i] += dv.x; v[i + 1] += dv.y; v[i + 2] += dv.z
+			com_vel += dv
+			# Body repulsion: shove the whole ball so its bounding sphere stays
+			# out of the collider (surface contact alone barely translates an
+			# incompressible ball — it just dents it).
+			var push := _collider_push(com)
+			if push != Vector3.ZERO:
+				for i in range(0, p.size(), 3):
+					p[i] += push.x; p[i + 1] += push.y; p[i + 2] += push.z
+				com += push
+				var nrm := push.normalized()
+				var inward: float = -com_vel.dot(nrm)
+				if inward > 0.0:
+					for i in range(0, p.size(), 3):
+						v[i] += nrm.x * inward; v[i + 1] += nrm.y * inward; v[i + 2] += nrm.z * inward
+			# Hard travel limit: past it, the ball can't retreat further and the
+			# soft contact takes over as a dent.
+			d = com - anchor_origin
+			if d.length() > anchor_limit:
+				var shift := d.normalized() * anchor_limit - d
+				for i in range(0, p.size(), 3):
+					p[i] += shift.x; p[i + 1] += shift.y; p[i + 2] += shift.z
+		"free":
+			pass
+
+	if gravity != Vector3.ZERO:
+		for i in range(0, p.size(), 3):
+			v[i] += gravity.x * dt; v[i + 1] += gravity.y * dt; v[i + 2] += gravity.z * dt
+
+	if remove_rotation:
+		_remove_rotation(p, v, com)
+
+
+# Shift needed to keep the body's bounding sphere (radius rest_radius) out of
+# the current collider, or zero if not overlapping. Pushes along the collider's
+# SDF gradient at the center of mass.
+func _collider_push(center: Vector3) -> Vector3:
+	if _last_collider == null:
+		return Vector3.ZERO
+	var dist: float = _last_collider.sdf(center)
+	if dist >= rest_radius:
+		return Vector3.ZERO
+	var e := 1e-3
+	var n := Vector3(
+		_last_collider.sdf(center + Vector3(e, 0, 0)) - _last_collider.sdf(center - Vector3(e, 0, 0)),
+		_last_collider.sdf(center + Vector3(0, e, 0)) - _last_collider.sdf(center - Vector3(0, e, 0)),
+		_last_collider.sdf(center + Vector3(0, 0, e)) - _last_collider.sdf(center - Vector3(0, 0, e)))
+	var nl := n.length()
+	if nl < 1e-9:
+		return Vector3.ZERO
+	return (n / nl) * (rest_radius - dist)
+
+
+# Project out the rigid angular velocity about `center` (contact slip would
+# otherwise slowly spin the body).
+func _remove_rotation(p: PackedFloat32Array, v: PackedFloat32Array, center: Vector3) -> void:
 	var lx := 0.0; var ly := 0.0; var lz := 0.0; var i_sum := 0.0
 	for i in range(0, p.size(), 3):
-		var rx := p[i] - rest_center.x
-		var ry := p[i + 1] - rest_center.y
-		var rz := p[i + 2] - rest_center.z
+		var rx := p[i] - center.x
+		var ry := p[i + 1] - center.y
+		var rz := p[i + 2] - center.z
 		lx += ry * v[i + 2] - rz * v[i + 1]
 		ly += rz * v[i] - rx * v[i + 2]
 		lz += rx * v[i + 1] - ry * v[i]
@@ -343,12 +438,29 @@ func _fix_center_and_rotation() -> void:
 	var k := 1.0 / ((2.0 / 3.0) * i_sum)  # spherical-shell inertia approximation
 	var wx := lx * k; var wy := ly * k; var wz := lz * k
 	for i in range(0, p.size(), 3):
-		var rx := p[i] - rest_center.x
-		var ry := p[i + 1] - rest_center.y
-		var rz := p[i + 2] - rest_center.z
+		var rx := p[i] - center.x
+		var ry := p[i + 1] - center.y
+		var rz := p[i + 2] - center.z
 		v[i] -= wy * rz - wz * ry
 		v[i + 1] -= wz * rx - wx * rz
 		v[i + 2] -= wx * ry - wy * rx
+
+
+# Teleport the body so its center of mass sits at `target`, at rest.
+func set_center(target: Vector3) -> void:
+	var com := Vector3.ZERO
+	for i in range(0, _pos_f.size(), 3):
+		com += Vector3(_pos_f[i], _pos_f[i + 1], _pos_f[i + 2])
+	com /= num_particles
+	var shift := target - com
+	for i in range(0, _pos_f.size(), 3):
+		_pos_f[i] += shift.x; _pos_f[i + 1] += shift.y; _pos_f[i + 2] += shift.z
+	_vel_f.fill(0.0)
+	rd.buffer_update(_buf.pos, 0, _pos_f.size() * 4, _pos_f.to_byte_array())
+	rd.buffer_update(_buf.prev, 0, _pos_f.size() * 4, _pos_f.to_byte_array())
+	rd.buffer_update(_buf.vel, 0, _vel_f.size() * 4, _vel_f.to_byte_array())
+	for i in num_particles:
+		pos_v3[i] = Vector3(_pos_f[i * 3], _pos_f[i * 3 + 1], _pos_f[i * 3 + 2])
 
 
 func reset() -> void:

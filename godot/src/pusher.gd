@@ -6,8 +6,11 @@ const SHAPES := {
 	"box": {"half_extents": Vector3(0.30, 0.30, 0.22), "rounding": 0.05},
 	"cylinder": {"radius": 0.28, "half_height": 0.30, "rounding": 0.04},
 	"sphere": {"radius": 0.35, "rounding": 0.0},
+	# Torus ("bagel") around the local Z axis; the hole radius is major - tube.
+	# Hole radius 0.9 is slightly under the ball radius 1.0 — a clean squeeze.
+	"torus": {"major": 1.4, "tube": 0.5},
 }
-const TYPE_IDS := {"box": 0, "cylinder": 1, "sphere": 2}
+const TYPE_IDS := {"box": 0, "cylinder": 1, "sphere": 2, "torus": 3}
 
 var type := "box"
 var origin := Vector3(0, 0, 3)
@@ -26,6 +29,8 @@ func bound_radius() -> float:
 			return s.radius
 		"cylinder":
 			return Vector2(s.radius, s.half_height).length() + s.rounding
+		"torus":
+			return s.major + s.tube
 		_:
 			return s.half_extents.length() + s.rounding
 
@@ -38,6 +43,8 @@ func tip_half_depth() -> float:
 			return s.radius
 		"cylinder":
 			return s.half_height + s.rounding
+		"torus":
+			return s.tube
 		_:
 			return s.half_extents.z + s.rounding
 
@@ -52,6 +59,9 @@ func sdf(world_p: Vector3) -> float:
 			var dr: float = Vector2(lp.x, lp.y).length() - s.radius
 			var dh: float = absf(lp.z) - s.half_height
 			return minf(maxf(dr, dh), 0.0) + Vector2(maxf(dr, 0.0), maxf(dh, 0.0)).length() - s.rounding
+		"torus":
+			var ring: float = Vector2(lp.x, lp.y).length() - s.major
+			return Vector2(ring, lp.z).length() - s.tube
 		_:
 			var q: Vector3 = lp.abs() - s.half_extents
 			var outside := Vector3(maxf(q.x, 0.0), maxf(q.y, 0.0), maxf(q.z, 0.0)).length()
@@ -66,5 +76,7 @@ func shape_params() -> PackedFloat32Array:
 			return PackedFloat32Array([s.radius, 0.0, 0.0, 0.0])
 		"cylinder":
 			return PackedFloat32Array([s.radius, s.half_height, 0.0, s.rounding])
+		"torus":
+			return PackedFloat32Array([s.major, s.tube, 0.0, 0.0])
 		_:
 			return PackedFloat32Array([s.half_extents.x, s.half_extents.y, s.half_extents.z, s.rounding])

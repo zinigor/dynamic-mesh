@@ -37,7 +37,7 @@ void main() {
 
 	// Radial shape constraint. Clamp so a dent can't collapse through the
 	// center or balloon without bound.
-	float new_radius = flow(rest_radii[i], length(p), P.plastic_yield);
+	float new_radius = flow(rest_radii[i], length(p - P.body_center), P.plastic_yield);
 	rest_radii[i] = clamp(new_radius, 0.25 * P.rest_radius, 1.3 * P.rest_radius);
 
 	// Edge constraints. Each undirected edge appears once per endpoint; both
