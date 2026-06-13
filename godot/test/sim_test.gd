@@ -16,30 +16,36 @@ const SoftBodyGPU = preload("res://src/softbody_gpu.gd")
 const DT := 1.0 / 60.0
 const CHECKS_PER_SUITE := 7
 const PLASTICITY_CHECKS := 5
+const TETHERED_CHECKS := 3
+const BAGEL_CHECKS := 4
+const SUITE_TOTAL := 3 * CHECKS_PER_SUITE + PLASTICITY_CHECKS + TETHERED_CHECKS + BAGEL_CHECKS
+var mesh: Dictionary
 var failures := 0
 var checks_run := 0
 
 
 func _init() -> void:
-	var mesh: Dictionary = Icosphere.create(1.0, 3)
-	var expected := 3 * CHECKS_PER_SUITE + PLASTICITY_CHECKS
+	mesh = Icosphere.create(1.0, 3)
+	var expected := SUITE_TOTAL
 
 	for shape in ["box", "cylinder", "sphere"]:
 		var cpu := SoftBodyCPU.new()
 		cpu.setup(mesh.positions, mesh.indices)
 		_run_suite("cpu/" + shape, cpu, shape)
-	var cpu_p := SoftBodyCPU.new()
-	cpu_p.setup(mesh.positions, mesh.indices)
-	_run_plasticity("cpu/plastic", cpu_p)
+	_run_plasticity("cpu/plastic", _fresh(SoftBodyCPU.new()))
+	_run_tethered("cpu/tethered", _fresh(SoftBodyCPU.new()))
+	_run_bagel("cpu/bagel", _fresh(SoftBodyCPU.new()))
 
 	var gpu := SoftBodyGPU.new()
 	if gpu.setup(mesh.positions, mesh.indices):
 		print("gpu device: ", gpu.device_name)
-		expected += 3 * CHECKS_PER_SUITE + PLASTICITY_CHECKS
+		expected += SUITE_TOTAL
 		for shape in ["box", "cylinder", "sphere"]:
 			gpu.reset()
 			_run_suite("gpu/" + shape, gpu, shape)
 		_run_plasticity("gpu/plastic", gpu)
+		_run_tethered("gpu/tethered", gpu)
+		_run_bagel("gpu/bagel", gpu)
 		gpu.cleanup()
 	else:
 		print("gpu solver unavailable (no local RenderingDevice) - skipped")
@@ -54,6 +60,29 @@ func _init() -> void:
 	else:
 		print("RESULT: PASS (%d checks)" % checks_run)
 	quit(1 if failures > 0 else 0)
+
+
+func _fresh(soft):
+	soft.setup(mesh.positions, mesh.indices)
+	return soft
+
+
+func _centroid_of(soft) -> Vector3:
+	var c := Vector3.ZERO
+	var pos: PackedVector3Array = soft.get_positions()
+	for p in pos:
+		c += p
+	return c / pos.size()
+
+
+# Max over vertices of |distance-from-own-center - rest radius|: how far the
+# body is from a perfect rest sphere, independent of where it has translated.
+func _shape_deviation(soft) -> float:
+	var com := _centroid_of(soft)
+	var dev := 0.0
+	for p in soft.get_positions():
+		dev = maxf(dev, absf((p - com).length() - soft.rest_radius))
+	return dev
 
 
 func _run_suite(label: String, soft, shape: String) -> void:
@@ -154,6 +183,85 @@ func _run_plasticity(label: String, soft) -> void:
 	var dent_idle := _max_deviation(soft)
 	_check("dent stable at rest (no runaway creep)", absf(dent_idle - dent) < 0.03,
 		"settled = %.3f, idle = %.3f" % [dent, dent_idle])
+
+
+# Spring anchor: a sustained push translates the ball away, but no further than
+# the limit, and it returns home once the tool leaves.
+func _run_tethered(label: String, soft) -> void:
+	print(label)
+	soft.reset()
+	soft.params.plastic_enabled = false
+	soft.params.edge_compliance = 2.5e-5  # default softness; body repulsion,
+	soft.params.shape_compliance = 3e-4   # not stiffness, drives translation
+	soft.anchor_mode = "spring"
+	soft.anchor_stiffness = 8.0
+	soft.anchor_damping = 4.0
+	soft.anchor_limit = 0.4
+	soft.gravity = Vector3.ZERO
+
+	var pusher := PusherTool.new()
+	pusher.type = "sphere"
+	var max_disp := 0.0
+	for f in 180:
+		var t := minf(f / 60.0, 1.0)
+		var tip := 1.6 + (0.3 - 1.6) * t  # press deep so the ball reaches the limit
+		pusher.set_transform(Vector3(0, 0, tip + pusher.tip_half_depth()), Basis.IDENTITY)
+		soft.step(DT, pusher)
+		max_disp = maxf(max_disp, _centroid_of(soft).length())
+
+	_check("positions finite (tethered)", _all_finite(soft.get_positions()))
+	_check("displacement reaches and respects the limit",
+		max_disp > 0.2 and max_disp <= soft.anchor_limit + 0.12,
+		"max displacement = %.3f (limit %.2f)" % [max_disp, soft.anchor_limit])
+
+	pusher.set_transform(Vector3(0, 0, 10), Basis.IDENTITY)  # tool clear of the ball
+	for f in 300:
+		soft.step(DT, pusher)
+	var home := _centroid_of(soft).length()
+	_check("returns to origin when released", home < 0.03, "|com| = %.4f" % home)
+
+
+# Free body + gravity through a torus whose hole is smaller than the ball: it
+# must squeeze through, then recover its shape on the far side.
+func _run_bagel(label: String, soft) -> void:
+	print(label)
+	soft.reset()
+	soft.params.plastic_enabled = false
+	soft.anchor_mode = "free"
+	soft.gravity = Vector3(0, -16, 0)
+	# Soft enough to deform through the constriction, stiff enough to spring
+	# back to a sphere on the far side; extra damping settles the wobble.
+	soft.params.shape_compliance = 2e-3
+	soft.params.edge_compliance = 1e-4
+	soft.params.damping = 2.0
+	soft.set_center(Vector3(0, 2.5, 0))
+
+	var torus := PusherTool.new()
+	torus.type = "torus"
+	# Orient the torus axis (local Z) to world Y so the hole faces the fall.
+	torus.set_transform(Vector3.ZERO, Basis(Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 1, 0)))
+
+	var throat := -1.0  # tightest waist measured while crossing the hole plane
+	var passed := false
+	for f in 700:
+		soft.step(DT, torus)
+		var com := _centroid_of(soft)
+		if absf(com.y) < 0.25:
+			var w := 0.0
+			for p in soft.get_positions():
+				if absf(p.y) < 0.2:
+					w = maxf(w, Vector2(p.x, p.z).length())
+			throat = w if throat < 0.0 else minf(throat, w)
+		if com.y < -0.6:
+			passed = true
+
+	_check("positions finite (bagel)", _all_finite(soft.get_positions()))
+	_check("ball passed through the hole", passed and _centroid_of(soft).y < -0.5,
+		"final y = %.2f" % _centroid_of(soft).y)
+	# Hole radius is 1.4 - 0.55 = 0.85; an unsqueezed ball would read ~1.0.
+	_check("squeezed at the throat", throat > 0.0 and throat < 0.95, "throat waist = %.3f" % throat)
+	var dev := _shape_deviation(soft)
+	_check("shape recovered after exit", dev < 0.18, "deviation = %.3f" % dev)
 
 
 func _check(name: String, ok: bool, detail := "") -> void:
